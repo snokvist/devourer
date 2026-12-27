@@ -126,6 +126,11 @@ bool PcieBus::open() {
 
   _container = ::open("/dev/vfio/vfio", O_RDWR | O_CLOEXEC);
   _group = ::open(("/dev/vfio/" + group).c_str(), O_RDWR | O_CLOEXEC);
+  /* Busy: another program has it, or what a dead one left is being ended. */
+  for (int i = 0; _group < 0 && errno == EBUSY && i < 80; i++) {
+    sleep_us(100000);
+    _group = ::open(("/dev/vfio/" + group).c_str(), O_RDWR | O_CLOEXEC);
+  }
   if (_container < 0 || _group < 0) {
     log('E', "pcie: opening vfio group %s: %s (bound to vfio-pci?)",
         group.c_str(), strerror(errno));
@@ -194,13 +199,8 @@ bool PcieBus::open() {
   _mmio = static_cast<volatile uint8_t *>(p);
   _mmio_len = reg.size;
 
-  _slab_len = 16u << 20;
-  p = mmap(nullptr, _slab_len, PROT_READ | PROT_WRITE,
-           MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-  if (p == MAP_FAILED)
+  if (!rings(_device, _cfg_off))
     return false;
-  _slab = static_cast<uint8_t *>(p);
-  memset(_slab, 0, _slab_len);
   struct vfio_iommu_type1_dma_map m{};
   m.argsz = sizeof m;
   m.flags = VFIO_DMA_MAP_FLAG_READ | VFIO_DMA_MAP_FLAG_WRITE;
@@ -212,12 +212,27 @@ bool PcieBus::open() {
     return false;
   }
 
+  log('I', "pcie: %s %04x:%04x, BAR0 %zu KiB, IOMMU group %s", _bdf.c_str(),
+      vid, _did, _mmio_len / 1024, group.c_str());
+  return true;
+}
+
+bool PcieBus::rings(int cfg, uint64_t cfg_off) {
+  _device = cfg;
+  _cfg_off = cfg_off;
+  _slab_len = 16u << 20;
+  void *p = mmap(nullptr, _slab_len, PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED)
+    return false;
+  _slab = static_cast<uint8_t *>(p);
+  memset(_slab, 0, _slab_len);
   /* Ring numbers and the RX sizes are the kernel's; TX is one ring for all
    * queues, the queue is in the TXD. */
   if (!carve(_tx, MT_WFDMA0_TX_RING(0), 512, 0) ||
       !carve(_fwdl, MT_WFDMA0_TX_RING(16), 128, 4096) ||
       !carve(_cmd, MT_WFDMA0_TX_RING(17), 256, 2048) ||
-      !carve(_rx_event, MT_WFDMA0_RX_RING(0), 8, 2048) ||
+      !carve(_rx_event, MT_WFDMA0_RX_RING(0), _events, 2048) ||
       !carve(_rx_data, MT_WFDMA0_RX_RING(2), 1536, 2048) ||
       !carve(_rx_wa, MT_WFDMA0_RX_RING(4), 512, 2048))
     return false;
@@ -227,8 +242,6 @@ bool PcieBus::open() {
   _slot = _slab + _slab_used;
   _slot_iova = kIova + static_cast<uint32_t>(_slab_used);
   _slab_used += _slots * kSlotSize;
-  log('I', "pcie: %s %04x:%04x, BAR0 %zu KiB, IOMMU group %s", _bdf.c_str(),
-      vid, _did, _mmio_len / 1024, group.c_str());
   return true;
 }
 
@@ -353,13 +366,17 @@ bool PcieBus::start() {
     return false;
   _running = true;
   dma_enable();
-  /* The ROM's MCU goes idle about 1.1 ms after the reset (its power bit in
-   * MT_CONN_ON_MISC drops; 24 of 24 starts of one MT7921). A first command
-   * around that moment was sometimes never fetched: 7 of about 90 starts. The
-   * kernel sends its first command later, and starts over if one times out. */
+  rom_idle();
+  return !_refused;
+}
+
+/* The ROM's MCU goes idle about 1.1 ms after the reset (its power bit in
+ * MT_CONN_ON_MISC drops; 24 of 24 starts of one MT7921). A first command
+ * around that moment was sometimes never fetched: 7 of about 90 starts. The
+ * kernel sends its first command later, and starts over if one times out. */
+void PcieBus::rom_idle() {
   wait(MT_CONN_ON_MISC, MT_TOP_MISC2_FW_PWR_ON, 0, 5);
   sleep_us(1000);
-  return !_refused;
 }
 
 bool PcieBus::before_firmware() {
@@ -380,6 +397,60 @@ void PcieBus::stop() {
   wfsys_reset();
   bus_master(false);
   sleep_us(2000);
+}
+
+void PcieBus::take_over_events() {
+  Ring &r = _rx_event;
+  /* The CPU index is the last entry given back, the next one the first to read. */
+  r.idx = (rr(r.regs + REG_CPU) + 1) % r.n;
+  r.part.clear();
+  r.skip = true; /* perhaps in the middle of a packet */
+  /* Emptied, but not given back before the other process died? Then the chip is
+   * past this entry, and it isn't marked done. */
+  if (rr(r.regs + REG_DMA) == r.idx)
+    return;
+  sleep_us(1000); /* the mark may be on its way */
+  if (r.desc[r.idx].ctrl & CTL_DMA_DONE)
+    return;
+  r.desc[r.idx].ctrl = PREP(CTL_SD_LEN0, r.buf_size);
+  barrier();
+  wr(r.regs + REG_CPU, r.idx);
+  r.idx = (r.idx + 1) % r.n;
+}
+
+bool PcieBus::halt() {
+  _running = false;
+  /* Ask for ownership only without it: a chip that is held in reset can't
+   * answer, and the driver has it by then. Twice, it may just be going. */
+  const auto ours = [&] {
+    return !(rr(MT_CONN_ON_LPCTL) & PCIE_LPCR_HOST_OWN_SYNC);
+  };
+  bool ok = ours();
+  sleep_us(1000);
+  ok = (ok && ours()) || ownership(true);
+  if (ok && !(rr(MT_WFSYS_SW_RST_B) & WFSYS_SW_RST_B)) {
+    /* Held in reset, its DMA off: for the whole time, then let it go, once.
+     * An MT7922 that was let go early, and asked for ownership before, never
+     * gave it again until a cold boot (2 of 2). */
+    sleep_us(50000);
+    set(MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
+    ok = wait(MT_WFSYS_SW_RST_B, WFSYS_SW_INIT_DONE, WFSYS_SW_INIT_DONE, 500);
+    if (ok)
+      rom_idle();
+    log(ok ? 'I' : 'E', "pcie: was held in reset; now 0x%08x, misc 0x%08x, ownership 0x%08x",
+        rr(MT_WFSYS_SW_RST_B), rr(MT_CONN_ON_MISC), rr(MT_CONN_ON_LPCTL));
+  } else if (ok) {
+    rom_idle(); /* it may have come out of a reset just now */
+    dma_disable(true);
+    ok = wfsys_reset();
+    if (ok)
+      rom_idle();
+    log(ok ? 'I' : 'E', "pcie: reset; now 0x%08x, misc 0x%08x, ownership 0x%08x",
+        rr(MT_WFSYS_SW_RST_B), rr(MT_CONN_ON_MISC), rr(MT_CONN_ON_LPCTL));
+  }
+  bus_master(false);
+  sleep_us(2000);
+  return ok;
 }
 
 PcieBus::~PcieBus() {
@@ -415,6 +486,12 @@ bool PcieBus::push(Ring &r, const uint8_t *buf, size_t len) {
   r.idx = next;
   wr(r.regs + REG_CPU, next);
   return true;
+}
+
+PcieBus::FirmwareRing PcieBus::firmware_ring() {
+  const Ring &r = _fwdl;
+  return {r.regs, r.desc, r.n, rr(r.regs + REG_CPU) % r.n,
+          r.buf,  r.buf_iova, static_cast<size_t>(r.n) * r.buf_size};
 }
 
 bool PcieBus::send_command(const uint8_t *buf, size_t len) {

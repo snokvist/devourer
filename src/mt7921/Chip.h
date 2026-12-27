@@ -75,6 +75,13 @@ public:
 
   /* `dir` holds linux-firmware's WIFI_*.bin, decompressed. */
   bool load_firmware(const std::string &dir);
+  /* Instead of load_firmware(): a program of the caller's on the WF MCU, started
+   * by the boot ROM. After Bus::start(): rom_ready(), load_program() (the image
+   * ends in the ROM's checksum word), start_program(). The ROM jumps without an
+   * answer, and what the program sends comes from the bus, not from pump(). */
+  bool rom_ready();
+  bool load_program(uint32_t entry, const uint8_t *image, size_t size);
+  bool start_program(uint32_t entry);
   bool init_mac();
   bool monitor(uint32_t channel, uint32_t bw_mhz, bool band6, int ht40 = 0);
   /* Before monitor(): pass frames with a bad FCS on, marked fcs_err. */

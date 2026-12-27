@@ -33,6 +33,7 @@ constexpr uint32_t PCIE_LPCR_HOST_SET_OWN = BIT(0);
 constexpr uint32_t PCIE_LPCR_HOST_CLR_OWN = BIT(1);
 constexpr uint32_t PCIE_LPCR_HOST_OWN_SYNC = BIT(2);
 constexpr uint32_t MT_CONN_ON_MISC = 0x7c0600f0;
+constexpr uint32_t MT_TOP_MISC_FW_STATE = GENMASK(2, 0);
 constexpr uint32_t MT_TOP_MISC2_FW_PWR_ON = BIT(0);
 constexpr uint32_t MT_TOP_MISC2_FW_N9_RDY = GENMASK(1, 0);
 constexpr uint32_t MT_TOP_LPCR_HOST_BAND0 = 0x18060010;
@@ -88,6 +89,9 @@ constexpr uint32_t MT_MDP_DCR0_DAMSDU_EN = BIT(15);
 constexpr uint32_t MT_MDP_DCR0_RX_HDR_TRANS_EN = BIT(19);
 constexpr uint32_t MT_MDP_DCR1 = 0x820cd004;
 constexpr uint32_t MT_MDP_DCR1_MAX_RX_LEN = GENMASK(15, 3);
+/* The download agent: 0x25 once all of a download has arrived. */
+constexpr uint32_t MT_PDA_STATUS = 0x54000808, MT_PDA_STATUS_DONE = 0x25;
+constexpr uint32_t MT_PDA_ERROR = 0x54000814;
 constexpr uint32_t MT_WTBL_UPDATE = 0x820d4230;
 constexpr uint32_t MT_WTBL_UPDATE_WLAN_IDX = GENMASK(9, 0);
 constexpr uint32_t MT_WTBL_UPDATE_ADM_COUNT_CLEAR = BIT(12);
