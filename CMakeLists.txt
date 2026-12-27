@@ -69,6 +69,7 @@ option(DEVOURER_MT7612U       "MediaTek MT7612U / MT7662U (2T2R 11ac USB)"      
 # factory's MediaTek id gate stays unconditional: with this OFF an MT76x0U
 # adapter is refused by name.
 option(DEVOURER_MT76X0U       "MediaTek MT7610U / MT7630U / MT7650U (1T1R 11ac USB, receive-only)" OFF)
+option(DEVOURER_MT7921U      "MediaTek MT7921AU: load a program through its boot ROM (raw IQ, no Wi-Fi)" OFF)
 
 # MediaTek MT7921 / MT7922 (Connac2, 2T2R 802.11ax) over vfio-pci. Compiles
 # src/mt7921 into libdevourer with Mt7921Radio, and builds its bench tool
@@ -396,11 +397,18 @@ endif()
 # --- MediaTek USB transport (shared) ---
 # The USB transport both MediaTek backends share (src/mt76usb): compiled once
 # when either is on.
-if(DEVOURER_MT7612U OR DEVOURER_MT76X0U)
+if(DEVOURER_MT7612U OR DEVOURER_MT76X0U OR DEVOURER_MT7921U)
     target_sources(devourer PRIVATE
         src/mt76usb/usb.cpp
         src/mt76usb/ring.cpp
         src/mt76usb/mt76usb.h)
+endif()
+
+# --- MediaTek MT7921AU (MT7961): the boot ROM only ---
+# Loads a program of the caller's; no vendor firmware, no Wi-Fi, not an IRadio.
+if(DEVOURER_MT7921U)
+    target_sources(devourer PRIVATE src/mt7921u/boot.cpp src/mt7921u/mt7921u.h)
+    target_compile_definitions(devourer PUBLIC DEVOURER_HAVE_MT7921U=1)
 endif()
 
 # --- MediaTek MT7612U (MT7662 MAC) ---
@@ -1251,6 +1259,13 @@ if(DEVOURER_MT7612U)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/mt7612u/include)
     add_test(NAME mt7612u_rx_ring COMMAND Mt7612uRxRingSelftest)
     set_tests_properties(mt7612u_rx_ring PROPERTIES TIMEOUT 10)
+endif()
+
+# The MT7921AU's ROM commands, byte for byte.
+if(DEVOURER_MT7921U)
+    add_executable(Mt7921uFrameSelftest tests/mt7921u_frame_selftest.cpp)
+    target_link_libraries(Mt7921uFrameSelftest PRIVATE devourer PkgConfig::libusb)
+    add_test(NAME mt7921u_frame COMMAND Mt7921uFrameSelftest)
 endif()
 
 # The MT76x0U RX ring's completion bookkeeping, through the same kind of test
